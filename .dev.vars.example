@@ -1,0 +1,2 @@
+# Your site's identity secret (sk_ident_...), from Resemble. Set it as a secret, never in wrangler.jsonc.
+RAD_SITE_SECRET=

@@ -1,0 +1,74 @@
+# Resemble Agent Detection for Cloudflare
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/resemble-ai/agent-detection-cloudflare)
+
+One Cloudflare Worker that runs Resemble Agent Detection in front of your site. You don't change your site's code.
+
+- **Adds our script for you.** The Worker adds the Agent Detection script to every HTML page and serves it from your own domain, under `/__rad/`. Your Content Security Policy needs no new hosts.
+- **Blocks agents at the edge.** On the paths you protect, it blocks visits Agent Detection has called agents. It also blocks requests that announce themselves as agents or aren't browsers, unless they're verified (by [Web Bot Auth](https://datatracker.ietf.org/wg/webbotauth/about/) or a crawler's published addresses). Every other request without a pass gets a short check page.
+- **Watch first.** In `watch` mode it blocks nothing and records what it would have done.
+- **Never breaks a page.** If the Worker fails or Resemble can't be reached within 1.5 s, the request goes through.
+
+> **Pilot.** This version runs against Resemble's pilot server. Ask your Resemble contact for a site key and identity secret.
+
+## Install
+
+### With the button
+
+1. Click **Deploy to Cloudflare** above and sign in to your Cloudflare account.
+2. When asked, enter your site key (`RAD_SITE_KEY`) and identity secret (`RAD_SITE_SECRET`).
+3. In the Cloudflare dashboard, open **Workers & Pages → resemble-agent-detection → Settings → Domains & Routes**. Add a route for your site, such as `www.example.com/*`.
+
+### With Wrangler
+
+```sh
+git clone https://github.com/resemble-ai/agent-detection-cloudflare
+cd agent-detection-cloudflare
+npm install
+# Edit wrangler.jsonc: set RAD_SITE_KEY, RAD_PROTECT and your route.
+npx wrangler secret put RAD_SITE_SECRET
+npx wrangler deploy
+```
+
+Start in `watch` mode. When the results look right, set `RAD_MODE` to `enforce` and deploy again.
+
+## Settings
+
+| Variable | What it does |
+| --- | --- |
+| `RAD_SITE_KEY` | Your publishable key, `pk_live_...` |
+| `RAD_SITE_SECRET` | Secret. Your identity secret. If it or the key is missing, the Worker passes every request through untouched |
+| `RAD_MODE` | `watch` (default) records only. `enforce` acts on protected paths. `off` passes everything through, so it's your kill switch |
+| `RAD_PROTECT` | Comma-separated paths. `/login` matches that path exactly, `/api/*` matches everything under `/api/`, and `*` matches every path. Put a method in front, as in `POST *`, to limit a rule to that method. Empty protects nothing |
+| `RAD_INJECT` | `false` if you add the script tag yourself. Then set the tag's `data-resemble-endpoint` to `/__rad/v1/events` |
+| `RAD_GATEWAY_URL` | The Resemble server the Worker talks to |
+| `RAD_DEBUG` | `true` adds an `x-rad-edge` header to every page, showing the pass and the decision |
+
+Example: `RAD_PROTECT = "/login, /signup, /checkout/*, POST /api/*"`
+
+## On a protected path
+
+| The request | What happens |
+| --- | --- |
+| Has a pass, and the visit was called an agent | Blocked (`403`) |
+| Has any other valid pass | Allowed |
+| Is a verified agent | Allowed |
+| Announces an AI agent, automation tool or HTTP client, comes from a headless browser, carries an unverified signature, or isn't a browser | Blocked (`403`) |
+| Anything else without a pass | Page navigations get a short check page that continues once the browser has a pass. API calls get a `403` |
+
+Every `403` has an `x-rad-edge` header that names the reason. API calls get JSON.
+
+## Native mobile apps
+
+Native apps call your APIs directly and never load a web page, so they never get a pass. Don't protect API paths that your iOS or Android apps use.
+
+## What leaves your site
+
+- **Sent to Resemble:** a fixed list of request headers (listed in `src/worker.js`), the method and URL, and the visitor's IP address. Resemble hashes the address, keeps only the URL's path, and uses the full URL only to check a signature.
+- **Never sent:** cookies, authorization headers, or page content.
+- **Set on your pages:** `__Host-rad_pass` (the pass, HttpOnly), `__Host-rad_n` (proof that a page came through the Worker, 10 minutes, HttpOnly) and `rad_pr` (a random id that links a request to the visit, 2 minutes).
+
+## Limits
+
+- The edge sees a request's headers and network, not how the visitor behaves. AI browsers and computer-use agents run a real browser and pass the check page. They're blocked on their next protected request once Agent Detection calls the visit an agent. Protect the actions that matter, such as sign-in, sign-up and payment.
+- If you rotate your identity secret, update `RAD_SITE_SECRET` straight away. Until then, pages still load but nothing is enforced.

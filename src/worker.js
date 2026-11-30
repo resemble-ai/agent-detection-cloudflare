@@ -1,0 +1,388 @@
+// Resemble Agent Detection for Cloudflare. Runs in front of your site, on your own zone.
+//
+// It does four things, and never breaks a page: any failure here still returns your page.
+//   1. Serves our script and its endpoint from your own domain (/__rad/...), and adds the
+//      script tag to your HTML, so you change no site code and no Content-Security-Policy.
+//   2. Gives each browser a signed, HttpOnly pass once our script has run on a page this
+//      Worker served, carrying RAD-S1's current verdict for the visit.
+//   3. On the paths you protect (RAD_PROTECT), when RAD_MODE is "enforce": blocks visits RAD-S1
+//      has called agents, blocks requests that declare themselves agents or aren't browsers
+//      unless they're verified (Web Bot Auth or a crawler's published addresses), and sends
+//      every other request without a pass to a short check page that runs our script.
+//   4. Reports page requests that matter (no pass yet, protected, signed, or stopped) after
+//      answering them, so "watch" mode shows the effect before you turn anything on.
+//
+// Variables:   RAD_SITE_KEY (pk_live_...), RAD_MODE (off | watch | enforce, default watch),
+//              RAD_PROTECT (comma list: "/login", "/api/*", "POST *"; empty protects nothing),
+//              RAD_INJECT ("false" to add the tag yourself), RAD_GATEWAY_URL (optional).
+// Secret:      RAD_SITE_SECRET, the site's identity secret from Agent Detection settings.
+
+export const VERSION = "1.0.0";
+const GATEWAY = "https://rad-gateway-prod.onrender.com";
+const BASE = "/__rad";
+const PASS = "__Host-rad_pass";
+const NONCE = "__Host-rad_n";
+const HELD = new Set(["pending", "human", "unverified", "bounce", "agent"]);
+const OUTCOMES = new Set(["human", "unverified", "bounce", "agent"]);
+// How long a pass lasts without a new batch. Our script sends batches while the page is in use.
+const PASS_TTL_S = { pending: 600, human: 28800, unverified: 7200, bounce: 7200, agent: 86400 };
+const NONCE_TTL_S = 600;
+const DECIDE_TIMEOUT_MS = 1500;
+const DECISION_CACHE_S = 300;
+const REQUEST_COOKIE_S = 120;
+const MAX_BATCH_BYTES = 512 * 1024;
+const KEY_SHAPE = /^pk_[A-Za-z0-9_]{8,120}$/;
+const REASON_SHAPE = /^[a-z_]{1,40}$/;
+
+// Only these leave your site. Cookies and auth headers never do.
+const HEADERS = [
+  "user-agent", "accept", "accept-language", "accept-encoding", "referer",
+  "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "sec-ch-ua-platform-version",
+  "sec-ch-ua-full-version-list", "sec-ch-ua-arch", "sec-ch-ua-model",
+  "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user", "sec-purpose", "purpose",
+  "signature-agent", "signature-input", "signature",
+];
+// Files agents read and people don't. Reported even though they aren't pages.
+const AGENT_PATHS = new Set(["/llms.txt", "/llms-full.txt", "/robots.txt", "/.well-known/agent-card.json", "/.well-known/ai-plugin.json"]);
+
+const isDocument = (response) => (response.headers.get("content-type") || "").toLowerCase().includes("text/html");
+const enc = new TextEncoder();
+const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const unb64url = (text) => Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+const safeReason = (reason) => (REASON_SHAPE.test(String(reason)) ? String(reason) : "unknown");
+
+export function config(env) {
+  const mode = ["off", "watch", "enforce"].includes(env.RAD_MODE) ? env.RAD_MODE : "watch";
+  const protect = String(env.RAD_PROTECT || "").split(",").map((p) => p.trim()).filter(Boolean).map((p) => {
+    const [a, b] = p.split(/\s+/);
+    return b ? { method: a.toUpperCase(), path: b } : { method: null, path: a };
+  });
+  const gateway = String(env.RAD_GATEWAY_URL || GATEWAY).replace(/\/$/, "");
+  // A key or secret that isn't there or isn't shaped right turns everything off rather than half on.
+  const usable = KEY_SHAPE.test(String(env.RAD_SITE_KEY || "")) && String(env.RAD_SITE_SECRET || "").length >= 16 && gateway.startsWith("https://");
+  return {
+    gateway, key: env.RAD_SITE_KEY, secret: env.RAD_SITE_SECRET,
+    mode: usable ? mode : "off", protect, inject: String(env.RAD_INJECT) !== "false",
+    debug: String(env.RAD_DEBUG) === "true",
+  };
+}
+
+export function isProtected(method, path, protect) {
+  return protect.some((p) => (!p.method || p.method === method) &&
+    (p.path === "*" || (p.path.endsWith("*") ? path.startsWith(p.path.slice(0, -1)) : path === p.path)));
+}
+
+// ------------------------------------------------------------------ the pass and the page nonce
+
+const keys = new Map();
+function passKey(secret) {
+  if (!keys.has(secret)) {
+    keys.set(secret, (async () => {
+      const root = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+      const derived = await crypto.subtle.sign("HMAC", root, enc.encode("rad-edge-pass-v1"));
+      return crypto.subtle.importKey("raw", derived, { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+    })());
+  }
+  return keys.get(secret);
+}
+
+// A pass is good only from the network it was given to: the full IPv4 address, or the IPv6 /64.
+export function ipScope(ip) {
+  if (!ip) return "";
+  if (!ip.includes(":")) return ip;
+  const [head, tail = ""] = ip.split("::");
+  const a = head ? head.split(":") : [], b = tail ? tail.split(":") : [];
+  const full = ip.includes("::") ? [...a, ...Array(8 - a.length - b.length).fill("0"), ...b] : a;
+  return full.slice(0, 4).map((g) => parseInt(g || "0", 16).toString(16)).join(":") + "::/64";
+}
+
+async function tag(key, label, value, size = 16) {
+  return b64url(await crypto.subtle.sign("HMAC", key, enc.encode(`${label}:${value}`))).slice(0, size);
+}
+
+async function signed(key, kind, payload) {
+  const body = b64url(enc.encode(JSON.stringify(payload)));
+  return `${body}.${b64url(await crypto.subtle.sign("HMAC", key, enc.encode(`${kind}.${body}`)))}`;
+}
+
+async function opened(key, kind, value) {
+  const [body, sig] = String(value).split(".");
+  if (!body || !sig || !(await crypto.subtle.verify("HMAC", key, unb64url(sig), enc.encode(`${kind}.${body}`)))) return null;
+  return JSON.parse(new TextDecoder().decode(unb64url(body)));
+}
+
+const cookie = (header, name) => (header || "").match(new RegExp(`(?:^|;\\s*)${name}=([A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+)`))?.[1];
+
+export async function issuePass(secret, outcome, sid, ip, ua, now = Date.now()) {
+  const key = await passKey(secret);
+  return signed(key, "pass", { o: outcome, s: String(sid || "").slice(0, 64), e: Math.floor(now / 1000) + PASS_TTL_S[outcome],
+                               i: await tag(key, "ip", ipScope(ip)), u: await tag(key, "ua", ua || "", 12) });
+}
+
+export async function readPass(secret, cookieHeader, ip, ua, now = Date.now()) {
+  const value = cookie(cookieHeader, PASS);
+  if (!value) return { state: "none" };
+  try {
+    const key = await passKey(secret);
+    const p = await opened(key, "pass", value);
+    if (!p) return { state: "invalid" };
+    if (!(p.e > now / 1000)) return { state: "expired" };
+    if (p.i !== (await tag(key, "ip", ipScope(ip))) || p.u !== (await tag(key, "ua", ua || "", 12))) return { state: "moved" };
+    return HELD.has(p.o) ? { state: p.o, sid: p.s } : { state: "invalid" };
+  } catch {
+    return { state: "invalid" };
+  }
+}
+
+// Set with every page this Worker serves. A batch earns a first pass only alongside it, so a
+// pass needs a page loaded from this site, not just a request shaped like our script's.
+export async function issueNonce(secret, ip, ua, now = Date.now()) {
+  const key = await passKey(secret);
+  return signed(key, "nonce", { e: Math.floor(now / 1000) + NONCE_TTL_S, i: await tag(key, "ip", ipScope(ip)), u: await tag(key, "ua", ua || "", 12) });
+}
+
+export async function readNonce(secret, cookieHeader, ip, ua, now = Date.now()) {
+  const value = cookie(cookieHeader, NONCE);
+  if (!value) return false;
+  try {
+    const key = await passKey(secret);
+    const n = await opened(key, "nonce", value);
+    return Boolean(n && n.e > now / 1000 && n.i === (await tag(key, "ip", ipScope(ip))) && n.u === (await tag(key, "ua", ua || "", 12)));
+  } catch {
+    return false;
+  }
+}
+
+const passCookie = (value, outcome) => `${PASS}=${value}; Path=/; Max-Age=${PASS_TTL_S[outcome]}; Secure; HttpOnly; SameSite=Lax`;
+const nonceCookie = (value) => `${NONCE}=${value}; Path=/; Max-Age=${NONCE_TTL_S}; Secure; HttpOnly; SameSite=Lax`;
+
+// ------------------------------------------------------------------ talking to RAD-S1
+
+const visitorIp = (request) => request.headers.get("cf-connecting-ip") || "";
+const userAgent = (request) => request.headers.get("user-agent") || "";
+
+function seenHeaders(request) {
+  const out = {};
+  for (const name of HEADERS) {
+    const value = request.headers.get(name);
+    if (value) out[name] = value;
+  }
+  return out;
+}
+
+const secretHeaders = (cfg) => ({ "content-type": "application/json", "x-agent-detection-key": cfg.key,
+                                  "x-agent-detection-secret": cfg.secret, "x-rad-edge-version": VERSION });
+
+export function report(request, response, cfg, id, seen = {}) {
+  // The full URL is only used to check a signature, then dropped, along with the address once it's hashed.
+  const body = { requests: [{ id, method: request.method, url: request.url, headers: seenHeaders(request), document: isDocument(response),
+                              ip: visitorIp(request) || undefined, ...seen }] };
+  return fetch(`${cfg.gateway}/v1/page-requests`, { method: "POST", headers: secretHeaders(cfg), body: JSON.stringify(body) });
+}
+
+async function cacheKey(request) {
+  const text = JSON.stringify([visitorIp(request), request.method, seenHeaders(request)]);
+  const hash = b64url(await crypto.subtle.digest("SHA-256", enc.encode(text)));
+  return new Request(`https://rad-edge.invalid/decide/${hash}`);
+}
+
+// What to do with a request on a protected path that has no pass. If RAD-S1 can't answer in time, the request goes through.
+export async function decide(request, cfg, ctx) {
+  const cache = globalThis.caches?.default;
+  const signedRequest = request.headers.has("signature");   // signed requests carry a fresh nonce, so their answer can't be reused
+  const key = cache && !signedRequest ? await cacheKey(request) : null;
+  if (key) {
+    const held = await cache.match(key).catch(() => null);
+    if (held) return held.json();
+  }
+  try {
+    const reply = await fetch(`${cfg.gateway}/v1/edge/decide`, {
+      method: "POST", headers: secretHeaders(cfg), signal: AbortSignal.timeout(DECIDE_TIMEOUT_MS),
+      body: JSON.stringify({ method: request.method, url: request.url, headers: seenHeaders(request), ip: visitorIp(request) || undefined, document: true }),
+    });
+    if (!reply.ok) return { action: "allow", reason: "gateway_unavailable" };
+    const answer = await reply.json();
+    if (!["allow", "challenge", "block"].includes(answer.action)) return { action: "allow", reason: "gateway_unavailable" };
+    const decided = { action: answer.action, reason: safeReason(answer.reason) };
+    const keep = Math.min(Number.isFinite(answer.cache_s) ? answer.cache_s : DECISION_CACHE_S, DECISION_CACHE_S);
+    if (key && keep > 0) ctx.waitUntil(cache.put(key, new Response(JSON.stringify(decided), { headers: { "cache-control": `max-age=${keep}` } })).catch(() => {}));
+    return decided;
+  } catch {
+    return { action: "allow", reason: "gateway_unavailable" };
+  }
+}
+
+// ------------------------------------------------------------------ what a visitor sees
+
+const wantsPage = (request) => (request.headers.get("accept") || "").includes("text/html") || request.headers.get("sec-fetch-dest") === "document";
+const isNavigation = (request) => (request.method === "GET" || request.method === "HEAD") && wantsPage(request);
+const isFormPost = (request) => request.method === "POST" && request.headers.get("sec-fetch-dest") === "document";
+
+const NO_STORE = { "cache-control": "no-store", "x-robots-tag": "noindex" };
+const PAGE_STYLE = "body{margin:0;min-height:100vh;display:grid;place-items:center;font:16px/1.5 system-ui,-apple-system,sans-serif;color:#18181b;background:#fafafa}main{max-width:420px;padding:32px;text-align:center}h1{font-size:20px;margin:16px 0 8px}p{margin:0;color:#52525b}small{display:block;margin-top:24px;color:#a1a1aa;font-size:12px}.s{width:28px;height:28px;margin:auto;border:3px solid #e4e4e7;border-top-color:#059669;border-radius:50%;animation:r .8s linear infinite}@keyframes r{to{transform:rotate(1turn)}}";
+
+export function blocked(request, reason) {
+  reason = safeReason(reason);
+  const ray = (request.headers.get("cf-ray") || "").replace(/[^A-Za-z0-9-]/g, "").slice(0, 40);
+  const headers = { ...NO_STORE, "x-rad-edge": `block; reason=${reason}` };
+  if (!wantsPage(request)) {
+    return new Response(JSON.stringify({ error: "automated_access_blocked", reason, ray }), { status: 403, headers: { ...headers, "content-type": "application/json" } });
+  }
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Access blocked</title><style>${PAGE_STYLE}</style></head><body><main><h1>Automated access is blocked</h1><p>This page doesn't accept automated visitors. If you're a person, contact the site and quote the reference below.</p><small>Resemble Agent Detection · ${reason}${ray ? " · " + ray : ""}</small></main></body></html>`;
+  return new Response(html, { status: 403, headers: { ...headers, "content-type": "text/html; charset=utf-8" } });
+}
+
+// A page that runs our script, waits for the pass, then loads the page that was asked for.
+// A form post can't be replayed, so after a post the page goes back to where the form was.
+export function challenge(cfg, reason, back = false) {
+  reason = safeReason(reason);
+  const next = back ? `location.replace(document.referrer&&new URL(document.referrer).origin===location.origin?document.referrer:"/")` : "location.reload()";
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>One moment…</title><style>${PAGE_STYLE}</style></head><body><main><div class="s"></div><h1>One moment</h1><p id="m">Checking your browser before you continue.</p><noscript><p>Turn on JavaScript to continue.</p></noscript><small>Resemble Agent Detection</small></main>
+<script async src="${BASE}/sdk.js" data-resemble-key="${cfg.key}" data-resemble-endpoint="${BASE}/v1/events"></script>
+<script>(()=>{let n=0;const t=setInterval(async()=>{n++;try{const r=await fetch("${BASE}/pass",{cache:"no-store",credentials:"same-origin"});if(r.status===204){clearInterval(t);${next};return}}catch{}if(n>=50){clearInterval(t);document.getElementById("m").textContent="We couldn't check your browser. Reload the page to try again."}},300)})();</script></body></html>`;
+  return new Response(html, { status: 403, headers: { ...NO_STORE, "content-type": "text/html; charset=utf-8", "x-rad-edge": `challenge; reason=${reason}` } });
+}
+
+function injectTag(response, cfg) {
+  let found = false;
+  const tagHtml = `<script async src="${BASE}/sdk.js" data-resemble-key="${cfg.key}" data-resemble-endpoint="${BASE}/v1/events"></script>`;
+  const point = (el) => {
+    found = true;
+    el.setAttribute("src", `${BASE}/sdk.js`);
+    el.setAttribute("data-resemble-key", cfg.key);
+    el.setAttribute("data-resemble-endpoint", `${BASE}/v1/events`);
+    for (const old of ["data-porter-key", "data-porter-endpoint", "integrity", "crossorigin"]) el.removeAttribute(old);
+  };
+  return new HTMLRewriter()
+    .on("script[data-resemble-key]", { element: point })
+    .on("script[data-porter-key]", { element: point })
+    .on("head", { element(el) { el.onEndTag((end) => { if (!found) { found = true; end.before(tagHtml, { html: true }); } }); } })
+    .transform(response);
+}
+
+// ------------------------------------------------------------------ routes under /__rad
+
+async function serveScript(cfg) {
+  const reply = await fetch(`${cfg.gateway}/sdk/agent-detection.js`, { cf: { cacheTtl: 300, cacheEverything: true } });
+  return new Response(reply.body, { status: reply.status, headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "public, max-age=300" } });
+}
+
+// Our script's batches go to RAD-S1 from here, with the visitor's address, and come back with a fresh pass.
+// A first pass needs the nonce from a page this Worker served and a fingerprint RAD-S1 has accepted;
+// after that, each batch renews the pass it holds.
+async function relayBatch(request, cfg) {
+  const declared = Number(request.headers.get("content-length") || 0);
+  if (declared > MAX_BATCH_BYTES) return new Response(null, { status: 413 });
+  const body = await request.arrayBuffer();
+  if (body.byteLength > MAX_BATCH_BYTES) return new Response(null, { status: 413 });
+  const url = new URL(request.url), ip = visitorIp(request), ua = userAgent(request), cookies = request.headers.get("cookie");
+  const held = await readPass(cfg.secret, cookies, ip, ua);
+  const earned = HELD.has(held.state) || await readNonce(cfg.secret, cookies, ip, ua);
+  const headers = new Headers();
+  for (const name of [...HEADERS, "content-type", "origin"]) {
+    const value = request.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  if (!headers.get("origin")) headers.set("origin", url.origin);
+  for (const [name, value] of Object.entries(secretHeaders(cfg))) if (name !== "content-type") headers.set(name, value);
+  headers.set("x-rad-visitor-ip", ip);
+  if (!earned) headers.set("x-rad-edge-unproven", "1");
+  const upstream = await fetch(`${cfg.gateway}/v1/edge/events${url.search}`, { method: "POST", headers, body });
+  const text = await upstream.text();
+  const out = new Headers({ "content-type": upstream.headers.get("content-type") || "application/json", "cache-control": "no-store" });
+  if (upstream.ok && earned) {
+    try {
+      const answer = JSON.parse(text);
+      // A first pass also needs RAD-S1 to hold the visit's browser fingerprint, which our script sends straight away.
+      if (answer.session_id && (HELD.has(held.state) || answer.need_env === false)) {
+        const outcome = OUTCOMES.has(answer.settled) ? answer.settled : "pending";
+        out.append("set-cookie", passCookie(await issuePass(cfg.secret, outcome, answer.session_id, ip, ua), outcome));
+      }
+    } catch {}
+  }
+  return new Response(text, { status: upstream.status, headers: out });
+}
+
+async function routeOwn(request, cfg, path) {
+  if (path === `${BASE}/sdk.js` && request.method === "GET") return serveScript(cfg);
+  if (path === `${BASE}/v1/events` && request.method === "POST") return relayBatch(request, cfg);
+  if (path === `${BASE}/pass` && request.method === "GET") {
+    const held = await readPass(cfg.secret, request.headers.get("cookie"), visitorIp(request), userAgent(request));
+    return new Response(null, { status: HELD.has(held.state) ? 204 : 401, headers: { "cache-control": "no-store" } });
+  }
+  return new Response("Not found", { status: 404 });
+}
+
+// ------------------------------------------------------------------ every other request
+
+async function withNonce(response, cfg, request) {
+  const out = new Response(response.body, response);
+  out.headers.append("set-cookie", nonceCookie(await issueNonce(cfg.secret, visitorIp(request), userAgent(request))));
+  return out;
+}
+
+export async function handle(request, env, ctx, origin = fetch) {
+  let cfg, url;
+  try {
+    cfg = config(env);
+    url = new URL(request.url);
+  } catch {
+    return origin(request);
+  }
+  if (cfg.mode === "off") return origin(request);
+  if (url.pathname.startsWith(`${BASE}/`)) {
+    try { return await routeOwn(request, cfg, url.pathname); } catch { return new Response("Unavailable", { status: 503 }); }
+  }
+
+  let pass = { state: "none" }, guarded = false, decided = null;
+  try {
+    pass = await readPass(cfg.secret, request.headers.get("cookie"), visitorIp(request), userAgent(request));
+    guarded = isProtected(request.method, url.pathname, cfg.protect);
+    if (guarded && cfg.mode === "enforce") {
+      // What was stopped is reported too, after the answer, so the dashboard can show it.
+      const stop = (answer, action, reason) => {
+        ctx.waitUntil(report(request, answer, cfg, crypto.randomUUID().replaceAll("-", ""), { pass: pass.state, protected: true, enforced: `${action}:${safeReason(reason)}` }).catch(() => {}));
+        return answer;
+      };
+      if (pass.state === "agent") return stop(blocked(request, "rad_verdict"), "block", "rad_verdict");
+      if (!HELD.has(pass.state)) {
+        decided = await decide(request, cfg, ctx);
+        if (decided.action === "block") return stop(blocked(request, decided.reason), "block", decided.reason);
+        if (decided.action === "challenge") {
+          if (isNavigation(request) || isFormPost(request)) {
+            return stop(await withNonce(challenge(cfg, decided.reason, isFormPost(request)), cfg, request), "challenge", decided.reason);
+          }
+          return stop(blocked(request, decided.reason), "block", decided.reason);
+        }
+      }
+    }
+  } catch {}
+
+  const response = await origin(request);
+  if (request.headers.get("upgrade")) return response;   // websockets and the like pass straight through
+  try {
+    const reading = request.method === "GET" || request.method === "HEAD";
+    const doc = isDocument(response);
+    if (!reading || !(doc || AGENT_PATHS.has(url.pathname))) return response;
+    // A visitor already holding a pass is known to RAD-S1 through its batches. Its ordinary pages
+    // aren't reported, which keeps calls to RAD-S1 to the requests that tell it something.
+    const telling = !HELD.has(pass.state) || guarded || request.headers.has("signature-agent") || AGENT_PATHS.has(url.pathname);
+    let id = null;
+    if (telling) {
+      id = crypto.randomUUID().replaceAll("-", "");
+      ctx.waitUntil(report(request, response, cfg, id, { pass: pass.state, protected: guarded }).catch(() => {}));
+    }
+    if (!doc) return response;
+    let answer = new Response(response.body, response);
+    // Our script reads this once and clears it. It's a random id with no other meaning.
+    if (id) answer.headers.append("set-cookie", `rad_pr=${id}; Path=/; Max-Age=${REQUEST_COOKIE_S}; SameSite=Lax; Secure`);
+    if (!HELD.has(pass.state)) answer.headers.append("set-cookie", nonceCookie(await issueNonce(cfg.secret, visitorIp(request), userAgent(request))));
+    if (cfg.debug) answer.headers.set("x-rad-edge", `pass=${pass.state}; protected=${guarded}${decided ? `; decided=${decided.action}:${decided.reason}` : ""}; v=${VERSION}`);
+    if (cfg.inject && typeof HTMLRewriter !== "undefined") answer = injectTag(answer, cfg);
+    return answer;
+  } catch {
+    return response;
+  }
+}
+
+export default { fetch: (request, env, ctx) => handle(request, env, ctx) };

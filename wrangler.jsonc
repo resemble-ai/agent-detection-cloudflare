@@ -1,0 +1,16 @@
+{
+  // Resemble Agent Detection for Cloudflare. See README.md.
+  "name": "resemble-agent-detection",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-11-01",
+  // Put the Worker in front of your site. Either list routes here, or add them in the Cloudflare
+  // dashboard under Workers & Pages → resemble-agent-detection → Settings → Domains & Routes.
+  // "routes": [{ "pattern": "www.example.com/*", "zone_name": "example.com" }],
+  "vars": {
+    "RAD_SITE_KEY": "pk_live_REPLACE_ME",
+    "RAD_MODE": "watch",
+    "RAD_PROTECT": "",
+    // Pilot server. Leave as is unless Resemble gives you another address.
+    "RAD_GATEWAY_URL": "https://rad-gateway-edge.onrender.com"
+  }
+}
