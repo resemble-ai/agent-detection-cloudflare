@@ -9,7 +9,8 @@
   "vars": {
     "RAD_SITE_KEY": "pk_live_REPLACE_ME",
     "RAD_MODE": "watch",
-    "RAD_PROTECT": "",
+    // Paths to protect when RAD_MODE is "enforce". In "watch" mode nothing is blocked.
+    "RAD_PROTECT": "/login, /signup",
     // Pilot server. Leave as is unless Resemble gives you another address.
     "RAD_GATEWAY_URL": "https://rad-gateway-edge.onrender.com"
   }
