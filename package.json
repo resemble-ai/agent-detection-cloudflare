@@ -9,5 +9,27 @@
   },
   "devDependencies": {
     "wrangler": "^4.0.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "RAD_SITE_SECRET": {
+        "description": "In [Resemble Agent Detection](https://app.resemble.ai/agent-detection), open your project, then **Install \u2192 At the edge \u2192 Deploy it yourself**. Enter your hostname and copy `RAD_SITE_SECRET` from the table. Keep it secret."
+      },
+      "RAD_SITE_KEY": {
+        "description": "In [Resemble Agent Detection](https://app.resemble.ai/agent-detection), open your project, then **Install \u2192 At the edge \u2192 Deploy it yourself**. Enter your hostname and copy `RAD_SITE_KEY` (starts with `pk_live_`)."
+      },
+      "RAD_MODE": {
+        "description": "Leave `watch`. You switch to enforce in Resemble after verifying. `off` here always wins, so it's your kill switch."
+      },
+      "RAD_PROTECT": {
+        "description": "Paths to guard, such as `/login, /signup, POST /api/*`. Copy it from the same table; you change it later in Resemble."
+      },
+      "RAD_HOSTNAMES": {
+        "description": "The hostname the Worker sits in front of, such as `www.example.com`. Copy it from the same table in Resemble."
+      },
+      "RAD_GATEWAY_URL": {
+        "description": "Copy it from the same table in Resemble, or leave it as is."
+      }
+    }
   }
 }
