@@ -17,7 +17,7 @@
 //              RAD_INJECT ("false" to add the tag yourself), RAD_GATEWAY_URL (optional).
 // Secret:      RAD_SITE_SECRET, the site's identity secret from Agent Detection settings.
 
-export const VERSION = "1.0.1";
+export const VERSION = "1.1.1";
 const GATEWAY = "https://rad-gateway-prod.onrender.com";
 const BASE = "/__rad";
 const PASS = "__Host-rad_pass";
@@ -33,6 +33,9 @@ const REQUEST_COOKIE_S = 120;
 const MAX_BATCH_BYTES = 512 * 1024;
 const KEY_SHAPE = /^pk_[A-Za-z0-9_]{8,120}$/;
 const REASON_SHAPE = /^[a-z_]{1,40}$/;
+const CONFIG_TIMEOUT_MS = 800;
+const CONFIG_TTL_MAX_S = 300;
+const OWN_COOKIES = new Set(["__Host-rad_pass", "__Host-rad_n", "rad_pr"]);
 
 // Only these leave your site. Cookies and auth headers never do.
 const HEADERS = [
@@ -51,21 +54,84 @@ const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).re
 const unb64url = (text) => Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
 const safeReason = (reason) => (REASON_SHAPE.test(String(reason)) ? String(reason) : "unknown");
 
-export function config(env) {
-  const mode = ["off", "watch", "enforce"].includes(env.RAD_MODE) ? env.RAD_MODE : "watch";
-  const protect = String(env.RAD_PROTECT || "").split(",").map((p) => p.trim()).filter(Boolean).map((p) => {
+export function parseRules(list) {
+  return (Array.isArray(list) ? list : String(list || "").split(",")).map((p) => String(p).trim()).filter(Boolean).map((p) => {
     const [a, b] = p.split(/\s+/);
     return b ? { method: a.toUpperCase(), path: b } : { method: null, path: a };
   });
+}
+
+const parseHosts = (list) => (Array.isArray(list) ? list : String(list || "").split(",")).map((h) => String(h).trim().toLowerCase()).filter(Boolean);
+
+// The Worker's own variables. Settings from the dashboard, when there are any, replace mode, paths, hostnames and
+// tag injection (see settings()), except that RAD_MODE=off here always wins: the customer can switch us off locally.
+export function config(env) {
+  const mode = ["off", "watch", "enforce"].includes(env.RAD_MODE) ? env.RAD_MODE : "watch";
   const gateway = String(env.RAD_GATEWAY_URL || GATEWAY).replace(/\/$/, "");
   // A key or secret that isn't there or isn't shaped right turns everything off rather than half on.
   const usable = KEY_SHAPE.test(String(env.RAD_SITE_KEY || "")) && String(env.RAD_SITE_SECRET || "").length >= 16 && gateway.startsWith("https://");
   return {
     gateway, key: env.RAD_SITE_KEY, secret: env.RAD_SITE_SECRET,
-    mode: usable ? mode : "off", protect, inject: String(env.RAD_INJECT) !== "false",
-    debug: String(env.RAD_DEBUG) === "true",
+    mode: usable ? mode : "off", localOff: mode === "off", protect: parseRules(env.RAD_PROTECT), hostnames: parseHosts(env.RAD_HOSTNAMES),
+    inject: String(env.RAD_INJECT) !== "false", debug: String(env.RAD_DEBUG) === "true", managed: false, rev: 0,
   };
 }
+
+// ------------------------------------------------------------------ settings from the dashboard
+
+let heldSettings = null;   // { owner, at, ttl, data } for this isolate
+
+async function settingsCacheKey(cfg) {
+  const id = b64url(await crypto.subtle.digest("SHA-256", enc.encode(`${cfg.gateway}|${cfg.key}|${cfg.secret}`)));
+  return new Request(`https://rad-edge.invalid/settings/${id}`);
+}
+
+async function fetchSettings(cfg, ctx) {
+  const reply = await fetch(`${cfg.gateway}/v1/edge/config`, { headers: secretHeaders(cfg), signal: AbortSignal.timeout(CONFIG_TIMEOUT_MS) });
+  // RAD-S1 no longer accepts this secret (removed in the dashboard, or rotated): the Worker switches itself off.
+  const data = reply.status === 401 ? { managed: true, mode: "off", protect: [], ttl: 60 } : reply.ok ? await reply.json() : null;
+  if (!data) throw new Error(`settings ${reply.status}`);
+  const ttl = Math.min(Math.max(Number(data.ttl) || 30, 5), CONFIG_TTL_MAX_S);
+  const kept = { managed: data.managed === true, mode: data.mode, protect: data.protect, hostnames: data.hostnames, inject: data.inject, rev: data.rev, ttl };
+  const cache = globalThis.caches?.default;
+  if (cache) ctx.waitUntil(cache.put(await settingsCacheKey(cfg), new Response(JSON.stringify(kept), { headers: { "cache-control": `max-age=${ttl}` } })).catch(() => {}));
+  return kept;
+}
+
+function applySettings(cfg, data) {
+  if (!data || !data.managed || !["off", "watch", "enforce"].includes(data.mode)) return cfg;
+  return { ...cfg, managed: true, rev: Number.isInteger(data.rev) ? data.rev : 0, mode: cfg.mode === "off" ? "off" : data.mode,
+           protect: parseRules(data.protect), hostnames: parseHosts(data.hostnames), inject: data.inject !== false };
+}
+
+// Held in the isolate, then the colo's cache, then fetched. An old copy is used while a new one is fetched,
+// and if RAD-S1 can't be reached the last copy (or the Worker's own variables) stays in force.
+export async function settings(cfg, ctx, now = Date.now()) {
+  const owner = `${cfg.gateway}|${cfg.key}`;
+  const mine = heldSettings && heldSettings.owner === owner ? heldSettings : null;
+  if (mine && now - mine.at < mine.ttl * 1000) return applySettings(cfg, mine.data);
+  const refresh = (async () => {
+    const cache = globalThis.caches?.default;
+    let data = null;
+    if (cache && !mine) {
+      const hit = await cache.match(await settingsCacheKey(cfg)).catch(() => null);
+      if (hit) data = await hit.json().catch(() => null);
+    }
+    data ||= await fetchSettings(cfg, ctx);
+    heldSettings = { owner, at: Date.now(), ttl: data.ttl || 30, data };
+    return data;
+  })().catch(() => {
+    if (mine) heldSettings = { ...mine, at: Date.now(), ttl: 15 };   // try again shortly, keep what we had
+    return mine ? mine.data : null;
+  });
+  if (mine) {
+    ctx.waitUntil(refresh);
+    return applySettings(cfg, mine.data);
+  }
+  return applySettings(cfg, await refresh);
+}
+
+export function resetSettingsForTests() { heldSettings = null; }
 
 // Origins disagree on what a path means: some decode %63 to "c", ignore case (IIS), collapse "//",
 // or drop ";params" (Java). Match rules against the most generous reading so no spelling of a
@@ -198,7 +264,7 @@ function seenHeaders(request) {
 }
 
 const secretHeaders = (cfg) => ({ "content-type": "application/json", "x-agent-detection-key": cfg.key,
-                                  "x-agent-detection-secret": cfg.secret, "x-rad-edge-version": VERSION });
+                                  "x-agent-detection-secret": cfg.secret, "x-rad-edge-version": VERSION, "x-rad-edge-rev": String(cfg.rev || 0) });
 
 export function report(request, response, cfg, id, seen = {}) {
   // The full URL is only used to check a signature, then dropped, along with the address once it's hashed.
@@ -270,9 +336,41 @@ export function challenge(cfg, reason, back = false) {
   return new Response(html, { status: 403, headers: { ...NO_STORE, "content-type": "text/html; charset=utf-8", "x-rad-edge": `challenge; reason=${reason}` } });
 }
 
+// A page with a nonce-based Content Security Policy only runs scripts carrying its nonce, so our tag takes the page's.
+export function cspNonce(response) {
+  const policy = response.headers.get("content-security-policy") || "";
+  const directives = policy.split(";").map((d) => d.trim().split(/\s+/));
+  for (const name of ["script-src-elem", "script-src", "default-src"]) {
+    const found = directives.find((parts) => (parts[0] || "").toLowerCase() === name);
+    if (found) return found.map((source) => /^'nonce-([A-Za-z0-9+/_=-]{8,200})'$/.exec(source)?.[1]).find(Boolean) || "";
+  }
+  return "";
+}
+
+// We add cookies to pages, so a page a shared cache could keep becomes private to the browser.
+export function keepPrivate(headers) {
+  const policy = (headers.get("cache-control") || "").split(",").map((d) => d.trim()).filter(Boolean);
+  if (!policy.length) return;
+  const kept = policy.filter((d) => !/^(public|s-maxage=.*|proxy-revalidate)$/i.test(d) && !/^private$/i.test(d));
+  if (!kept.some((d) => /^no-store$/i.test(d))) kept.unshift("private");
+  headers.set("cache-control", kept.join(", "));
+}
+
+function withoutOwnCookies(request) {
+  const raw = request.headers.get("cookie");
+  if (!raw) return request;
+  const kept = raw.split(";").map((c) => c.trim()).filter((c) => c && !OWN_COOKIES.has(c.split("=")[0]));
+  if (kept.length === raw.split(";").filter((c) => c.trim()).length) return request;
+  const headers = new Headers(request.headers);
+  if (kept.length) headers.set("cookie", kept.join("; "));
+  else headers.delete("cookie");
+  return new Request(request, { headers });
+}
+
 function injectTag(response, cfg) {
   let found = false;
-  const tagHtml = `<script async src="${BASE}/sdk.js" data-resemble-key="${cfg.key}" data-resemble-endpoint="${BASE}/v1/events"></script>`;
+  const nonce = cspNonce(response);
+  const tagHtml = `<script async src="${BASE}/sdk.js" data-resemble-key="${cfg.key}" data-resemble-endpoint="${BASE}/v1/events"${nonce ? ` nonce="${nonce}"` : ""}></script>`;
   const point = (el) => {
     found = true;
     el.setAttribute("src", `${BASE}/sdk.js`);
@@ -284,6 +382,7 @@ function injectTag(response, cfg) {
     .on("script[data-resemble-key]", { element: point })
     .on("script[data-porter-key]", { element: point })
     .on("head", { element(el) { el.onEndTag((end) => { if (!found) { found = true; end.before(tagHtml, { html: true }); } }); } })
+    .onDocument({ end(end) { if (!found) { found = true; end.append(tagHtml, { html: true }); } } })   // a page with no <head>
     .transform(response);
 }
 
@@ -330,7 +429,22 @@ async function relayBatch(request, cfg) {
   return new Response(text, { status: upstream.status, headers: out });
 }
 
+// Lets Resemble check that this Worker, holding this site's secret, answers on this hostname. Only someone who
+// knows the secret can produce or check the proof, and it says nothing else about the site.
+async function health(request, cfg) {
+  const url = new URL(request.url);
+  const challengeText = url.searchParams.get("c") || "";
+  const body = { version: VERSION };
+  if (/^[a-f0-9]{32,128}$/.test(challengeText)) {
+    const key = await crypto.subtle.importKey("raw", enc.encode(cfg.secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const proof = await crypto.subtle.sign("HMAC", key, enc.encode(`rad-edge-health-v1.${url.hostname}.${challengeText}`));
+    Object.assign(body, { host: url.hostname, mode: cfg.mode, rev: cfg.rev || 0, managed: cfg.managed, proof: b64url(proof) });
+  }
+  return new Response(JSON.stringify(body), { headers: { "content-type": "application/json", ...NO_STORE } });
+}
+
 async function routeOwn(request, cfg, path) {
+  if (path === `${BASE}/health` && request.method === "GET") return health(request, cfg);
   if (path === `${BASE}/sdk.js` && request.method === "GET") return serveScript(cfg);
   if (path === `${BASE}/v1/events` && request.method === "POST") return relayBatch(request, cfg);
   if (path === `${BASE}/pass` && request.method === "GET") {
@@ -357,9 +471,12 @@ export async function handle(request, env, ctx, origin = fetch) {
     return origin(request);
   }
   if (cfg.mode === "off") return origin(request);
-  if (url.pathname.startsWith(`${BASE}/`)) {
+  try { cfg = await settings(cfg, ctx); } catch {}
+  if (cfg.hostnames.length && !cfg.hostnames.includes(url.hostname.toLowerCase())) return origin(request);
+  if (url.pathname.startsWith(`${BASE}/`) && (cfg.mode !== "off" || url.pathname === `${BASE}/health`)) {
     try { return await routeOwn(request, cfg, url.pathname); } catch { return new Response("Unavailable", { status: 503 }); }
   }
+  if (cfg.mode === "off") return origin(withoutOwnCookies(request));   // switched off in the dashboard
 
   let pass = { state: "none" }, guarded = false, decided = null;
   try {
@@ -385,11 +502,17 @@ export async function handle(request, env, ctx, origin = fetch) {
     }
   } catch {}
 
-  const response = await origin(request);
+  const response = await origin(withoutOwnCookies(request));
   if (request.headers.get("upgrade")) return response;   // websockets and the like pass straight through
   try {
     const reading = request.method === "GET" || request.method === "HEAD";
     const doc = isDocument(response);
+    // In watch mode a protected request is reported whatever its method or type, so the dashboard
+    // shows what enforcing would stop on form posts and API calls too. Enforce mode reports its own stops above.
+    if (guarded && cfg.mode === "watch" && !(reading && doc)) {
+      ctx.waitUntil(report(request, response, cfg, crypto.randomUUID().replaceAll("-", ""), { pass: pass.state, protected: true }).catch(() => {}));
+      return response;
+    }
     if (!reading || !(doc || AGENT_PATHS.has(url.pathname))) return response;
     // A visitor already holding a pass is known to RAD-S1 through its batches. Its ordinary pages
     // aren't reported, which keeps calls to RAD-S1 to the requests that tell it something.
@@ -404,7 +527,8 @@ export async function handle(request, env, ctx, origin = fetch) {
     // Our script reads this once and clears it. It's a random id with no other meaning.
     if (id) answer.headers.append("set-cookie", `rad_pr=${id}; Path=/; Max-Age=${REQUEST_COOKIE_S}; SameSite=Lax; Secure`);
     if (!HELD.has(pass.state)) answer.headers.append("set-cookie", nonceCookie(await issueNonce(cfg.secret, visitorIp(request), userAgent(request))));
-    if (cfg.debug) answer.headers.set("x-rad-edge", `pass=${pass.state}; protected=${guarded}${decided ? `; decided=${decided.action}:${decided.reason}` : ""}; v=${VERSION}`);
+    if (id || !HELD.has(pass.state)) keepPrivate(answer.headers);
+    if (cfg.debug) answer.headers.set("x-rad-edge", `pass=${pass.state}; protected=${guarded}${decided ? `; decided=${decided.action}:${decided.reason}` : ""}; mode=${cfg.mode}; rev=${cfg.rev}; v=${VERSION}`);
     if (cfg.inject && typeof HTMLRewriter !== "undefined") answer = injectTag(answer, cfg);
     return answer;
   } catch {
