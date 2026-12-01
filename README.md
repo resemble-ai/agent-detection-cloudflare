@@ -1,4 +1,4 @@
-<p align="center"><img src=".github/assets/banner.png" alt="Resemble × Cloudflare: detect AI agents at the edge" width="100%"></p>
+<p align="center"><img src=".github/assets/banner-agents-edge.png" alt="Resemble × Cloudflare: detect AI agents at the edge" width="100%"></p>
 
 # Resemble Agent Detection for Cloudflare
 
