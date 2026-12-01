@@ -18,9 +18,10 @@ One Cloudflare Worker that runs Resemble Agent Detection in front of your site. 
 
 ### With the button
 
-1. Click **Deploy to Cloudflare** above and sign in to your Cloudflare account.
-2. When asked, enter your site key (`RAD_SITE_KEY`) and identity secret (`RAD_SITE_SECRET`).
-3. In the Cloudflare dashboard, open **Workers & Pages → resemble-agent-detection → Settings → Domains & Routes**. Add a route for your site, such as `www.example.com/*`.
+1. In Resemble Agent Detection, open your project, then **Install → At the edge → Deploy it yourself**. Enter the hostname the Worker will sit in front of. Resemble shows every value the next step asks for, each under its field name, with a Copy button.
+2. Click **Deploy to Cloudflare** (here or in Resemble), sign in to Cloudflare, and paste each value into the field of the same name.
+3. In Cloudflare, open **Workers & Pages → resemble-agent-detection → Settings → Domains & Routes**. Add a route for your site, such as `www.example.com/*`. The hostname needs the orange cloud (proxied).
+4. Back in Resemble, open your site once and click **Check now** to verify. Then you can switch to enforce.
 
 ### With Wrangler
 
@@ -40,7 +41,7 @@ Start in `watch` mode. When the results look right, set `RAD_MODE` to `enforce` 
 | Variable | What it does |
 | --- | --- |
 | `RAD_SITE_KEY` | Your publishable key, `pk_live_...` |
-| `RAD_SITE_SECRET` | Secret. Your identity secret. If it or the key is missing, the Worker passes every request through untouched |
+| `RAD_SITE_SECRET` | Secret. The Worker secret Resemble shows under **Deploy it yourself** (your project's identity secret also works). If it or the key is missing, the Worker passes every request through untouched |
 | `RAD_MODE` | `watch` (default) records only. `enforce` acts on protected paths. `off` passes everything through, so it's your kill switch, and it always wins |
 | `RAD_PROTECT` | Comma-separated paths. `/login` matches that path exactly, `/api/*` matches everything under `/api/`, and `*` matches every path. Put a method in front, as in `POST *`, to limit a rule to that method. Empty protects nothing |
 | `RAD_HOSTNAMES` | Optional. Comma-separated hostnames the Worker acts on. Requests for any other hostname pass through untouched. Empty means every hostname the Worker's routes send it |

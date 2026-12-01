@@ -1,2 +1,2 @@
-# Your site's identity secret (sk_ident_...), from Resemble. Set it as a secret, never in wrangler.jsonc.
+# From Resemble: your project → Install → At the edge → Deploy it yourself. Set it as a secret, never in wrangler.jsonc.
 RAD_SITE_SECRET=
