@@ -1,3 +1,5 @@
+<p align="center"><img src=".github/assets/banner.png" alt="Resemble × Cloudflare: detect AI agents at the edge" width="100%"></p>
+
 # Resemble Agent Detection for Cloudflare
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/resemble-ai/agent-detection-cloudflare)
