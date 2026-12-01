@@ -17,7 +17,7 @@
 //              RAD_INJECT ("false" to add the tag yourself), RAD_GATEWAY_URL (optional).
 // Secret:      RAD_SITE_SECRET, the site's identity secret from Agent Detection settings.
 
-export const VERSION = "1.0.0";
+export const VERSION = "1.0.1";
 const GATEWAY = "https://rad-gateway-prod.onrender.com";
 const BASE = "/__rad";
 const PASS = "__Host-rad_pass";
@@ -67,9 +67,36 @@ export function config(env) {
   };
 }
 
+// Origins disagree on what a path means: some decode %63 to "c", ignore case (IIS), collapse "//",
+// or drop ";params" (Java). Match rules against the most generous reading so no spelling of a
+// protected path gets past. Over-matching only costs a check; under-matching is a bypass.
+export function canonPath(path) {
+  let p = String(path || "/");
+  for (let i = 0; i < 3 && /%[0-9a-f]{2}/i.test(p); i++) {
+    try { p = decodeURIComponent(p); } catch { p = p.replace(/%([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16))); }
+  }
+  p = p.replace(/\\/g, "/").replace(/;[^/]*/g, "").replace(/\/{2,}/g, "/").toLowerCase();
+  const out = [];
+  for (const seg of p.split("/")) {
+    if (seg === "..") out.pop();
+    else if (seg !== "." && seg !== "") out.push(seg);
+  }
+  return "/" + out.join("/");
+}
+
 export function isProtected(method, path, protect) {
-  return protect.some((p) => (!p.method || p.method === method) &&
-    (p.path === "*" || (p.path.endsWith("*") ? path.startsWith(p.path.slice(0, -1)) : path === p.path)));
+  const m = method === "HEAD" ? "GET" : method;
+  const c = canonPath(path);
+  return protect.some((p) => {
+    if (p.method && p.method !== m && p.method !== method) return false;
+    if (p.path === "*") return true;
+    if (p.path.endsWith("*")) {
+      const prefix = canonPath(p.path.slice(0, -1)) ;
+      const base = prefix === "/" ? "/" : prefix + (p.path.slice(0, -1).endsWith("/") ? "/" : "");
+      return c.startsWith(base) || (base.endsWith("/") && c === base.slice(0, -1));
+    }
+    return c === canonPath(p.path);
+  });
 }
 
 // ------------------------------------------------------------------ the pass and the page nonce
