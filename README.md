@@ -18,7 +18,7 @@ One Cloudflare Worker that runs Resemble Agent Detection in front of your site. 
 
 ### With the button
 
-1. In Resemble Agent Detection, open your project, then **Install → At the edge → Deploy it yourself**. Enter the hostname the Worker will sit in front of. Resemble shows every value the next step asks for, each under its field name, with a Copy button.
+1. In [Resemble Agent Detection](https://app.resemble.ai/hub/agent-detection), open your project, then **Install → At the edge → Deploy it yourself**. Enter the hostname the Worker will sit in front of. Resemble shows every value the next step asks for, each under its field name, with a Copy button.
 2. Click **Deploy to Cloudflare** (here or in Resemble), sign in to Cloudflare, and paste each value into the field of the same name.
 3. In Cloudflare, open **Workers & Pages → resemble-agent-detection → Settings → Domains & Routes**. Add a route for your site, such as `www.example.com/*`. The hostname needs the orange cloud (proxied).
 4. Back in Resemble, open your site once and click **Check now** to verify. Then you can switch to enforce.
