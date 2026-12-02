@@ -135,6 +135,12 @@ Native apps call your APIs directly and never load a web page, so they never get
 - The edge sees a request's headers and network, not how the visitor behaves. AI browsers and computer-use agents run a real browser and pass the check page. They're blocked on their next protected request once Agent Detection calls the visit an agent. Protect the actions that matter, such as sign-in, sign-up and payment.
 - If you rotate your identity secret, update `RAD_SITE_SECRET` straight away. Until then, pages still load but nothing is enforced.
 
+## Versions, security and contributing
+
+- **Versions:** see [CHANGELOG.md](CHANGELOG.md) and [releases](https://github.com/resemble-ai/agent-detection-cloudflare/releases). `GET /__rad/health` tells you which one your site runs.
+- **Security:** report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
+- **Contributing:** see [CONTRIBUTING.md](CONTRIBUTING.md). `npm test` runs the tests.
+
 ## License
 
 [Apache-2.0](LICENSE).
