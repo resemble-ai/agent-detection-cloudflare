@@ -9,7 +9,7 @@ One Cloudflare Worker that runs Resemble Agent Detection in front of your site. 
 - **Adds our script for you.** The Worker adds the Agent Detection script to every HTML page and serves it from your own domain, under `/__rad/`. Your Content Security Policy needs no new hosts.
 - **Blocks agents at the edge.** On the paths you protect, it blocks visits Agent Detection has called agents. It also blocks requests that announce themselves as agents or aren't browsers, unless they're verified (by [Web Bot Auth](https://datatracker.ietf.org/wg/webbotauth/about/) or a crawler's published addresses). Every other request without a pass gets a short check page.
 - **Watch first.** In `watch` mode it blocks nothing and records what it would have done.
-- **Never breaks a page.** If the Worker fails or Resemble can't be reached within 1.5 s, the request goes through.
+- **Never breaks a page.** If the Worker hits an error, Cloudflare hands the request to your site as if the Worker weren't there. If Resemble is slow or down, requests go through after at most 1.5 s, and only the first visitor in each Cloudflare data centre waits; the rest aren't held up.
 - **Checks itself.** `GET /__rad/health` on your site returns the Worker's version, so you can see it's in front of your site.
 
 > **Pilot.** This version runs against Resemble's pilot server, which only knows Resemble pilot projects. Keys from app.resemble.ai don't work with it yet. Ask your Resemble contact for a pilot site key and identity secret.

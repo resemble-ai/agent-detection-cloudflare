@@ -17,8 +17,8 @@
 //              RAD_INJECT ("false" to add the tag yourself), RAD_GATEWAY_URL (optional).
 // Secret:      RAD_SITE_SECRET, the site's identity secret from Agent Detection settings.
 
-export const VERSION = "1.1.1";
-const GATEWAY = "https://rad-gateway-prod.onrender.com";
+export const VERSION = "1.1.2";
+const GATEWAY = "https://rad.resemble.ai";
 const BASE = "/__rad";
 const PASS = "__Host-rad_pass";
 const NONCE = "__Host-rad_n";
@@ -35,6 +35,11 @@ const KEY_SHAPE = /^pk_[A-Za-z0-9_]{8,120}$/;
 const REASON_SHAPE = /^[a-z_]{1,40}$/;
 const CONFIG_TIMEOUT_MS = 800;
 const CONFIG_TTL_MAX_S = 300;
+// When RAD-S1 is slow or failing, stop asking it for a while, so visitors don't keep waiting on it.
+const SETTINGS_BACKOFF_S = 30;
+const DECIDE_BACKOFF_S = 10;
+const SCRIPT_TIMEOUT_MS = 3000;
+const RELAY_TIMEOUT_MS = 5000;
 const OWN_COOKIES = new Set(["__Host-rad_pass", "__Host-rad_n", "rad_pr"]);
 
 // Only these leave your site. Cookies and auth headers never do.
@@ -118,10 +123,16 @@ export async function settings(cfg, ctx, now = Date.now()) {
       if (hit) data = await hit.json().catch(() => null);
     }
     data ||= await fetchSettings(cfg, ctx);
-    heldSettings = { owner, at: Date.now(), ttl: data.ttl || 30, data };
+    heldSettings = { owner, at: Date.now(), ttl: data.ttl || SETTINGS_BACKOFF_S, data };
     return data;
   })().catch(() => {
-    if (mine) heldSettings = { ...mine, at: Date.now(), ttl: 15 };   // try again shortly, keep what we had
+    // Keep what we had (or the Worker's own variables) and try again later, so a slow RAD-S1 costs one visitor
+    // one short wait per isolate, not every request.
+    heldSettings = mine ? { ...mine, at: Date.now(), ttl: 15 } : { owner, at: Date.now(), ttl: SETTINGS_BACKOFF_S, data: null };
+    const cache = globalThis.caches?.default;
+    if (cache && !mine) {   // tell the other isolates in this data centre too (an empty copy = use the Worker's own variables)
+      ctx.waitUntil(settingsCacheKey(cfg).then((key) => cache.put(key, new Response("{}", { headers: { "cache-control": `max-age=${SETTINGS_BACKOFF_S}` } }))).catch(() => {}));
+    }
     return mine ? mine.data : null;
   });
   if (mine) {
@@ -131,7 +142,7 @@ export async function settings(cfg, ctx, now = Date.now()) {
   return applySettings(cfg, await refresh);
 }
 
-export function resetSettingsForTests() { heldSettings = null; }
+export function resetSettingsForTests() { heldSettings = null; decideDownUntil.clear(); }
 
 // Origins disagree on what a path means: some decode %63 to "c", ignore case (IIS), collapse "//",
 // or drop ";params" (Java). Match rules against the most generous reading so no spelling of a
@@ -279,7 +290,26 @@ async function cacheKey(request) {
   return new Request(`https://rad-edge.invalid/decide/${hash}`);
 }
 
-// What to do with a request on a protected path that has no pass. If RAD-S1 can't answer in time, the request goes through.
+// What to do with a request on a protected path that has no pass. If RAD-S1 can't answer in time, the request goes
+// through, and so do this isolate's next DECIDE_BACKOFF_S seconds of requests, without asking again.
+const decideDownUntil = new Map();   // gateway -> time
+const UNAVAILABLE = { action: "allow", reason: "gateway_unavailable" };
+const downKey = (cfg) => new Request(`https://rad-edge.invalid/down/${encodeURIComponent(cfg.gateway)}`);
+function gatewayDown(cfg, ctx) {
+  decideDownUntil.set(cfg.gateway, Date.now() + DECIDE_BACKOFF_S * 1000);
+  const cache = globalThis.caches?.default;   // and the other isolates in this data centre
+  if (cache) ctx.waitUntil(cache.put(downKey(cfg), new Response("1", { headers: { "cache-control": `max-age=${DECIDE_BACKOFF_S}` } })).catch(() => {}));
+  return UNAVAILABLE;
+}
+
+async function knownDown(cfg, cache) {
+  if (Date.now() < (decideDownUntil.get(cfg.gateway) || 0)) return true;
+  if (!cache) return false;
+  const marked = await cache.match(downKey(cfg)).catch(() => null);
+  if (marked) decideDownUntil.set(cfg.gateway, Date.now() + 2000);
+  return Boolean(marked);
+}
+
 export async function decide(request, cfg, ctx) {
   const cache = globalThis.caches?.default;
   const signedRequest = request.headers.has("signature");   // signed requests carry a fresh nonce, so their answer can't be reused
@@ -288,20 +318,21 @@ export async function decide(request, cfg, ctx) {
     const held = await cache.match(key).catch(() => null);
     if (held) return held.json();
   }
+  if (await knownDown(cfg, cache)) return UNAVAILABLE;
   try {
     const reply = await fetch(`${cfg.gateway}/v1/edge/decide`, {
       method: "POST", headers: secretHeaders(cfg), signal: AbortSignal.timeout(DECIDE_TIMEOUT_MS),
       body: JSON.stringify({ method: request.method, url: request.url, headers: seenHeaders(request), ip: visitorIp(request) || undefined, document: true }),
     });
-    if (!reply.ok) return { action: "allow", reason: "gateway_unavailable" };
+    if (!reply.ok) return gatewayDown(cfg, ctx);
     const answer = await reply.json();
-    if (!["allow", "challenge", "block"].includes(answer.action)) return { action: "allow", reason: "gateway_unavailable" };
+    if (!["allow", "challenge", "block"].includes(answer?.action)) return gatewayDown(cfg, ctx);
     const decided = { action: answer.action, reason: safeReason(answer.reason) };
     const keep = Math.min(Number.isFinite(answer.cache_s) ? answer.cache_s : DECISION_CACHE_S, DECISION_CACHE_S);
     if (key && keep > 0) ctx.waitUntil(cache.put(key, new Response(JSON.stringify(decided), { headers: { "cache-control": `max-age=${keep}` } })).catch(() => {}));
     return decided;
   } catch {
-    return { action: "allow", reason: "gateway_unavailable" };
+    return gatewayDown(cfg, ctx);
   }
 }
 
@@ -388,9 +419,18 @@ function injectTag(response, cfg) {
 
 // ------------------------------------------------------------------ routes under /__rad
 
+// Only a good copy is cached. If RAD-S1 can't serve it, the page just runs without our script.
 async function serveScript(cfg) {
-  const reply = await fetch(`${cfg.gateway}/sdk/agent-detection.js`, { cf: { cacheTtl: 300, cacheEverything: true } });
-  return new Response(reply.body, { status: reply.status, headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "public, max-age=300" } });
+  try {
+    const reply = await fetch(`${cfg.gateway}/sdk/agent-detection.js`, {
+      cf: { cacheEverything: true, cacheTtlByStatus: { "200-299": 300, "300-599": 0 } }, signal: AbortSignal.timeout(SCRIPT_TIMEOUT_MS),
+    });
+    if (reply.ok) {
+      const code = await reply.text();
+      return new Response(code, { headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "public, max-age=300" } });
+    }
+  } catch {}
+  return new Response("/* Resemble Agent Detection is unavailable right now. */", { status: 503, headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-store" } });
 }
 
 // Our script's batches go to RAD-S1 from here, with the visitor's address, and come back with a fresh pass.
@@ -413,7 +453,7 @@ async function relayBatch(request, cfg) {
   for (const [name, value] of Object.entries(secretHeaders(cfg))) if (name !== "content-type") headers.set(name, value);
   headers.set("x-rad-visitor-ip", ip);
   if (!earned) headers.set("x-rad-edge-unproven", "1");
-  const upstream = await fetch(`${cfg.gateway}/v1/edge/events${url.search}`, { method: "POST", headers, body });
+  const upstream = await fetch(`${cfg.gateway}/v1/edge/events${url.search}`, { method: "POST", headers, body, signal: AbortSignal.timeout(RELAY_TIMEOUT_MS) });
   const text = await upstream.text();
   const out = new Headers({ "content-type": upstream.headers.get("content-type") || "application/json", "cache-control": "no-store" });
   if (upstream.ok && earned) {
@@ -536,4 +576,11 @@ export async function handle(request, env, ctx, origin = fetch) {
   }
 }
 
-export default { fetch: (request, env, ctx) => handle(request, env, ctx) };
+// Last line of defence: if anything in this Worker throws, Cloudflare sends the request to the site as if the Worker
+// weren't there, instead of showing its own error page.
+export default {
+  fetch(request, env, ctx) {
+    ctx.passThroughOnException?.();
+    return handle(request, env, ctx);
+  },
+};
