@@ -13,7 +13,7 @@
     "RAD_PROTECT": "/login, /signup",
     // Optional: only act on these hostnames, comma-separated. Empty acts on every hostname routed here.
     "RAD_HOSTNAMES": "",
-    // Pilot server. Leave as is unless Resemble gives you another address.
-    "RAD_GATEWAY_URL": "https://rad-gateway-edge.onrender.com"
+    // Resemble's server. Leave as is unless Resemble gives you another address.
+    "RAD_GATEWAY_URL": "https://rad.resemble.ai"
   }
 }
