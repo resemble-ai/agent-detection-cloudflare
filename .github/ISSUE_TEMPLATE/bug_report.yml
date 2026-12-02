@@ -1,0 +1,37 @@
+name: Bug report
+description: Something the Worker did that it shouldn't have, or didn't do.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Never paste `RAD_SITE_SECRET`, cookies or authorization headers here.** This repository is public.
+        If you think you've found a vulnerability, [report it privately](https://github.com/resemble-ai/agent-detection-cloudflare/security/advisories/new) instead.
+  - type: input
+    id: version
+    attributes:
+      label: Worker version
+      description: From `GET /__rad/health` on your site.
+      placeholder: 1.1.2
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options: [watch, enforce, off]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+      description: The URL path, the method, and the browser or client.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Reference
+      description: The `x-rad-edge` response header, and the reference code on the block page, if there was one.
+      render: text
