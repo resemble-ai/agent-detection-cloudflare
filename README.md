@@ -4,15 +4,26 @@
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/resemble-ai/agent-detection-cloudflare)
 
-One Cloudflare Worker that runs Resemble Agent Detection in front of your site. You don't change your site's code.
+A Cloudflare Worker that puts Resemble Agent Detection in front of your site. It tells people from AI agents, and can block the agents before a request reaches your servers. You don't change your site's code.
+
+## Resemble Agent Detection and RAD-S1
+
+[Resemble Agent Detection](https://www.resemble.ai/products/agent-detection) tells you who is really visiting your site: a person, or an AI agent acting for one. That includes computer-use agents that drive a real browser, browser automation such as Playwright and Browser Use, stealth browsers, and scripted clients.
+
+It runs on [RAD-S1](https://www.resemble.ai/learn/models/rad-s1) (Resemble Agent Detection, System One), a behavioural model that reads how each visitor moves, clicks, scrolls and types. It doesn't trust the user agent, which agents can fake. Rules over the browser, request headers and [Web Bot Auth](https://datatracker.ietf.org/wg/webbotauth/about/) signatures add context. A small script collects the signals; all scoring runs on Resemble's servers. Read more in the [launch post](https://www.resemble.ai/resources/introducing-ai-agent-detection) and the [docs](https://docs.resemble.ai/detect/agent-detection).
+
+On its own, Agent Detection gives each visit a verdict and leaves the blocking to you. This Worker adds the edge:
+
+- **It catches requests that never run a script,** such as HTTP clients, scrapers and headless tools, from their headers and network alone.
+- **It acts on RAD-S1's verdict before the request reaches your servers,** on the paths you choose.
+
+## What the Worker does
 
 - **Adds our script for you.** The Worker adds the Agent Detection script to every HTML page and serves it from your own domain, under `/__rad/`. Your Content Security Policy needs no new hosts.
-- **Blocks agents at the edge.** On the paths you protect, it blocks visits Agent Detection has called agents. It also blocks requests that announce themselves as agents or aren't browsers, unless they're verified (by [Web Bot Auth](https://datatracker.ietf.org/wg/webbotauth/about/) or a crawler's published addresses). Every other request without a pass gets a short check page.
+- **Blocks agents at the edge.** On the paths you protect, it blocks visits RAD-S1 has called agents. It also blocks requests that announce themselves as agents or aren't browsers, unless they're verified (by Web Bot Auth or a crawler's published addresses). Every other request without a pass gets a short check page.
 - **Watch first.** In `watch` mode it blocks nothing and records what it would have done.
-- **Never breaks a page.** If the Worker hits an error, Cloudflare hands the request to your site as if the Worker weren't there. If Resemble is slow or down, requests go through after at most 1.5 s, and only the first visitor in each Cloudflare data centre waits; the rest aren't held up.
+- **Never breaks a page.** If the Worker hits an error, Cloudflare hands the request to your site as if the Worker weren't there. If Resemble is slow or down, requests go through after at most 1.5 s, and only the first visitor in each Cloudflare data centre waits.
 - **Checks itself.** `GET /__rad/health` on your site returns the Worker's version, so you can see it's in front of your site.
-
-> **Pilot.** This version runs against Resemble's pilot server, which only knows Resemble pilot projects. Keys from app.resemble.ai don't work with it yet. Ask your Resemble contact for a pilot site key and identity secret.
 
 ## Install
 
@@ -69,6 +80,46 @@ Every `403` has an `x-rad-edge` header that names the reason, and the block page
 
 In `watch` mode, the same decisions are recorded, including API calls on protected paths, but nothing is blocked.
 
+## How it works
+
+```
+visitor ──► Cloudflare ──► Worker ──► your site
+                             │  ▲
+                             ▼  │  reports, decisions, settings, verdicts
+                         Resemble (RAD-S1)
+```
+
+**Every page.** The Worker fetches your page, then rewrites the HTML on the way out (`HTMLRewriter`) to add `<script async src="/__rad/sdk.js">`, reusing your CSP nonce if the page has one. It sets a short-lived page cookie (`__Host-rad_n`) that proves the page came through the Worker. After the response has gone out, it reports the request to Resemble (`ctx.waitUntil`), so reporting adds no wait. Pages it adds cookies to are marked `private`, so a shared cache can't hand them to someone else.
+
+**The script.** `/__rad/sdk.js` is fetched from Resemble and cached for 5 minutes. The script sends its signals in batches to `/__rad/v1/events`. The Worker relays each batch with the visitor's IP address and gets back RAD-S1's current verdict.
+
+**The pass.** With that verdict the Worker sets `__Host-rad_pass`, an HttpOnly cookie signed with HMAC-SHA256 using a key derived from your secret. It carries the outcome, the session, an expiry, and tags that tie it to the visitor's IP address (the full IPv4 address, or the IPv6 /64) and user agent. The Worker checks a pass itself, with no call to Resemble. A first pass needs the page cookie and a browser fingerprint RAD-S1 has accepted, so a client can't get one by posting a made-up batch.
+
+| Outcome | Pass lasts |
+| --- | --- |
+| `pending` (no verdict yet) | 10 minutes |
+| `human` | 8 hours |
+| `unverified`, `bounce` | 2 hours |
+| `agent` | 24 hours |
+
+Each batch the script sends renews the pass.
+
+**A protected request without a pass.** The Worker asks Resemble (`POST /v1/edge/decide`) whether to allow, challenge or block, and waits at most 1.5 s. Answers are cached for up to 5 minutes per IP address and set of headers. Requests with a Web Bot Auth signature are never answered from the cache.
+
+**Settings.** The Worker fetches its settings from Resemble (`GET /v1/edge/config`) about every 30 seconds and keeps them in memory and in the data centre's cache.
+
+**When Resemble fails.**
+- An error inside the Worker hands the request to your site (`passThroughOnException`), never to an error page.
+- A failed settings call is remembered for 30 s, and the Worker uses its own variables.
+- A failed decision lets the request through, and is remembered for 10 s across the data centre, so only the first visitor waits.
+- The script gives up after 3 s, and only a good copy is cached. Batches give up after 5 s. Either way the page still loads.
+
+We tested each failure on Cloudflare: Resemble hanging, slow, returning errors or junk, dropping the connection, or not resolving. Every page, protected page and API call reached the site. With Resemble hanging, the first request per data centre waited up to 2.6 s; the rest ran at normal speed.
+
+**Cost per request.** In our tests on Cloudflare, the Worker added about 10 ms (median) to HTML pages and about 2 ms to other files. Requests that already hold a pass don't call Resemble.
+
+**The code.** Everything is in `src/worker.js`, one file with no dependencies. Detection itself runs on Resemble's servers; the Worker only relays signals and enforces the answers.
+
 ## Native mobile apps
 
 Native apps call your APIs directly and never load a web page, so they never get a pass. Don't protect API paths that your iOS or Android apps use.
@@ -83,3 +134,7 @@ Native apps call your APIs directly and never load a web page, so they never get
 
 - The edge sees a request's headers and network, not how the visitor behaves. AI browsers and computer-use agents run a real browser and pass the check page. They're blocked on their next protected request once Agent Detection calls the visit an agent. Protect the actions that matter, such as sign-in, sign-up and payment.
 - If you rotate your identity secret, update `RAD_SITE_SECRET` straight away. Until then, pages still load but nothing is enforced.
+
+## License
+
+[Apache-2.0](LICENSE).
